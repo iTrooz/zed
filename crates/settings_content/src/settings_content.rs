@@ -797,10 +797,15 @@ pub struct GitPanelSettingsContent {
     /// Default: false
     pub collapse_untracked_diff: Option<bool>,
 
-    /// Whether to show entries with tree or flat view in the panel
+    /// Whether to show entries with tree or flat view in the panel.
     ///
     /// Default: false
     pub tree_view: Option<bool>,
+
+    /// Whether clicking a history commit expands its changed files instead of opening its diff.
+    ///
+    /// Default: false
+    pub history_expand_commits: Option<bool>,
 
     /// Whether to show the addition/deletion change count next to each file in the Git panel.
     ///

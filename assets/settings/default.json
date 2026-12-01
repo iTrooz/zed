@@ -1134,10 +1134,13 @@
     //
     // Default: false
     "collapse_untracked_diff": false,
-    // Whether to show entries with tree or flat view in the panel
+    // Whether to show entries with tree or flat view in the panel.
+    // Also groups files expanded in the history view by directory.
     //
     // Default: false
     "tree_view": false,
+    // Expand commits on click instead of opening the full commit diff.
+    "history_expand_commits": false,
     // Whether the git panel should open on startup.
     //
     // Default: false

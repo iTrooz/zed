@@ -70,6 +70,7 @@ struct StateInner {
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
     scrollbar_drag_start_height: Option<Pixels>,
     measuring_behavior: ListMeasuringBehavior,
+    retain_height_estimates: bool,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
 }
@@ -322,6 +323,7 @@ impl ListState {
             reset: false,
             scrollbar_drag_start_height: None,
             measuring_behavior: ListMeasuringBehavior::default(),
+            retain_height_estimates: false,
             item_measurement_ready: None,
             follow_state: FollowState::default(),
         })));
@@ -490,6 +492,22 @@ impl ListState {
         self.splice_focusable(old_range, (0..count).map(|_| None))
     }
 
+    /// Replace items with height estimates that remain available after a resize.
+    pub fn splice_with_height_hints(
+        &self,
+        old_range: Range<usize>,
+        heights: impl IntoIterator<Item = Pixels>,
+    ) {
+        self.0.borrow_mut().retain_height_estimates = true;
+        self.splice_items(
+            old_range,
+            heights.into_iter().map(|height| ListItem::Unmeasured {
+                size_hint: Some(size(px(0.), height)),
+                focus_handle: None,
+            }),
+        );
+    }
+
     /// Register with the list state that the items in `old_range` have been replaced
     /// by new items. As opposed to [`Self::splice`], this method allows an iterator of optional focus handles
     /// to be supplied to properly integrate with items in the list that can be focused. If a focused item
@@ -499,6 +517,18 @@ impl ListState {
         old_range: Range<usize>,
         focus_handles: impl IntoIterator<Item = Option<FocusHandle>>,
     ) {
+        self.splice_items(
+            old_range,
+            focus_handles
+                .into_iter()
+                .map(|focus_handle| ListItem::Unmeasured {
+                    size_hint: None,
+                    focus_handle,
+                }),
+        );
+    }
+
+    fn splice_items(&self, old_range: Range<usize>, items: impl IntoIterator<Item = ListItem>) {
         let state = &mut *self.0.borrow_mut();
 
         let mut old_items = state.items.cursor::<Count>(());
@@ -507,12 +537,9 @@ impl ListState {
 
         let mut spliced_count = 0;
         new_items.extend(
-            focus_handles.into_iter().map(|focus_handle| {
+            items.into_iter().map(|item| {
                 spliced_count += 1;
-                ListItem::Unmeasured {
-                    size_hint: None,
-                    focus_handle,
-                }
+                item
             }),
             (),
         );
@@ -1573,7 +1600,11 @@ impl Element for List {
         {
             let new_items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint: if state.retain_height_estimates {
+                        item.size_hint()
+                    } else {
+                        None
+                    },
                     focus_handle: item.focus_handle(),
                 }),
                 (),
@@ -3820,6 +3851,30 @@ mod test {
                 .into_any_element()
             },
         );
+    }
+
+    #[gpui::test]
+    fn test_spliced_height_hints_allow_dragging_to_unmeasured_rows(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(0, crate::ListAlignment::Top, px(0.));
+        let render_row = |index| {
+            let height = if index % 2 == 0 { 40. } else { 20. };
+            div().h(px(height)).w_full().into_any()
+        };
+        state.splice_with_height_hints(
+            0..0,
+            (0..60).map(|index| if index % 2 == 0 { px(40.) } else { px(20.) }),
+        );
+
+        draw_list(&state, 100., render_row, cx);
+        state.scrollbar_drag_started();
+        let max_offset = state.max_offset_for_scrollbar();
+        assert_eq!(max_offset.y, px(1700.));
+        state.set_offset_from_scrollbar(point(px(0.), -max_offset.y));
+        state.scrollbar_drag_ended();
+        draw_list(&state, 100., render_row, cx);
+
+        assert!(state.bounds_for_item(59).is_some());
     }
 
     fn painted_item(

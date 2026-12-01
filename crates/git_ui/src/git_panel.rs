@@ -1,4 +1,5 @@
 mod branch_mode;
+mod history_files;
 
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
@@ -10,7 +11,7 @@ use crate::commit_context_menu::{
 };
 use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::{CommitAvatar, CommitTooltip};
-use crate::commit_view::CommitView;
+use crate::commit_view::{CommitView, CommitViewOptions};
 use crate::git_panel_settings::GitPanelScrollbarAccessor;
 use crate::project_diff::{Diff, ProjectDiff};
 use crate::remote_output::{self, RemoteAction, SuccessMessage};
@@ -36,9 +37,9 @@ use futures::channel::oneshot::Canceled;
 use git::Oid;
 use git::commit::ParsedCommitMessage;
 use git::repository::{
-    Branch, CommitData, CommitDetails, CommitOptions, CommitSummary, DiffType, FetchOptions,
-    GitCommitTemplate, GitCommitter, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-    Remote, RemoteCommandOutput, ResetMode, Upstream, UpstreamTracking, UpstreamTrackingStatus,
+    Branch, CommitDetails, CommitOptions, CommitSummary, DiffType, FetchOptions, GitCommitTemplate,
+    GitCommitter, InitialGraphCommitData, LogOrder, LogSource, PushOptions, Remote,
+    RemoteCommandOutput, ResetMode, Upstream, UpstreamTracking, UpstreamTrackingStatus,
     get_git_committer,
 };
 use git::stash::GitStash;
@@ -55,9 +56,12 @@ use git::{
 use gpui::{
     AbsoluteLength, Action, Anchor, AnyElement, AsyncApp, AsyncWindowContext, ClickEvent,
     ClipboardItem, DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext,
-    MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ReadGlobal, ScrollStrategy,
-    Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored,
-    deferred, uniform_list,
+    ListAlignment, ListSizingBehavior, ListState, MouseButton, MouseDownEvent, Pixels, Point,
+    PromptLevel, ReadGlobal, ScrollStrategy, Subscription, Task, TaskExt, TextStyle,
+    UniformListScrollHandle, WeakEntity, actions, anchored, deferred, list, uniform_list,
+};
+use history_files::{
+    HistoryFileState, HistoryRow, HistorySelection, history_rows, selected_row_index,
 };
 use itertools::Itertools;
 use language::{Buffer, BufferEvent, File};
@@ -87,7 +91,7 @@ use settings::{
     SettingsStore, StatusStyle, update_settings_file,
 };
 use smallvec::SmallVec;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::ops::Range;
 use std::path::Path;
@@ -123,6 +127,7 @@ const RECENT_COMMIT_COUNT: usize = 3;
 // TODO: We should revise this part. It seems the indentation width is not aligned with the one in project panel
 const TREE_INDENT: f32 = 16.0;
 const MAX_HISTORY_TAG_CHIPS: usize = 3;
+const HISTORY_CHILD_HEIGHT: gpui::Rems = gpui::Rems(1.5);
 // Horizontal offset that aligns the tree indent guides with the row icon column.
 const INDENT_GUIDE_LEFT_OFFSET: gpui::Pixels = gpui::px(19.);
 
@@ -657,6 +662,13 @@ enum CommitHistory {
     /// An empty list means the repository has no commits.
     Loaded(Rc<[CommitHistoryEntry]>),
     Error(SharedString),
+}
+
+#[derive(Default)]
+struct RenderedHistory {
+    settings: Option<(bool, bool)>,
+    rows: Rc<[HistoryRow]>,
+    focused_row: Option<(HistorySelection, Option<usize>)>,
 }
 
 /// Discarding only unstaged changes leaves the index alone, so such an op says
@@ -1358,8 +1370,13 @@ pub struct GitPanel {
     bulk_staging: Option<BulkStaging>,
     stash_entries: GitStash,
     active_tab: GitPanelTab,
-    commit_history_scroll_handle: UniformListScrollHandle,
+    commit_history_list: ListState,
+    rendered_history: RefCell<RenderedHistory>,
     commit_history: CommitHistory,
+    history_files: HashMap<Oid, HistoryFileState>,
+    history_collapsed_directories: HashSet<(Oid, String)>,
+    history_load_generation: u64,
+    focused_history_row: Option<HistorySelection>,
     focused_history_entry: Option<usize>,
     active_history_sha: Option<Oid>,
     history_keyboard_nav: bool,
@@ -1581,6 +1598,7 @@ impl GitPanel {
                     update_entries = true;
                 }
                 if (diff_stats != was_diff_stats) || update_entries {
+                    // This also repaints History when the shared tree setting changes.
                     this.update_visible_entries(window, cx);
                 }
                 if file_icons != was_file_icons
@@ -1617,10 +1635,18 @@ impl GitPanel {
             let scroll_handle = UniformListScrollHandle::new();
 
             let mut was_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
-            let _settings_subscription = cx.observe_global::<SettingsStore>(move |_, cx| {
+            let mut history_expand_commits =
+                GitPanelSettings::get_global(cx).history_expand_commits;
+            let _settings_subscription = cx.observe_global::<SettingsStore>(move |this, cx| {
                 let is_ai_enabled = AgentSettings::get_global(cx).enabled(cx);
                 if was_ai_enabled != is_ai_enabled {
                     was_ai_enabled = is_ai_enabled;
+                    cx.notify();
+                }
+                let expand_commits = GitPanelSettings::get_global(cx).history_expand_commits;
+                if history_expand_commits != expand_commits {
+                    history_expand_commits = expand_commits;
+                    this.focused_history_row = None;
                     cx.notify();
                 }
             });
@@ -1767,8 +1793,13 @@ impl GitPanel {
                 bulk_staging: None,
                 stash_entries: Default::default(),
                 active_tab: GitPanelTab::Changes,
-                commit_history_scroll_handle: UniformListScrollHandle::new(),
+                commit_history_list: ListState::new(0, ListAlignment::Top, px(100.)),
+                rendered_history: RefCell::default(),
                 commit_history: CommitHistory::Loading,
+                history_files: HashMap::default(),
+                history_collapsed_directories: HashSet::default(),
+                history_load_generation: 0,
+                focused_history_row: None,
                 focused_history_entry: None,
                 active_history_sha: None,
                 history_keyboard_nav: false,
@@ -2400,7 +2431,12 @@ impl GitPanel {
             dispatch_context.add("menu");
             match self.active_tab {
                 GitPanelTab::Changes => dispatch_context.add("ChangesList"),
-                GitPanelTab::History => dispatch_context.add("HistoryList"),
+                GitPanelTab::History => {
+                    dispatch_context.add("HistoryList");
+                    if GitPanelSettings::get_global(cx).history_expand_commits {
+                        dispatch_context.add("ExpandableHistory");
+                    }
+                }
             }
         }
 
@@ -2418,7 +2454,7 @@ impl GitPanel {
         // Clicking into the panel also focuses it, and that shouldn't show the
         // keyboard focus border.
         if self.active_tab == GitPanelTab::History
-            && self.focused_history_entry.is_some()
+            && (self.focused_history_entry.is_some() || self.focused_history_row.is_some())
             && window.last_input_was_keyboard()
         {
             self.history_keyboard_nav = true;
@@ -2454,6 +2490,37 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_tab == GitPanelTab::History
+            && GitPanelSettings::get_global(cx).history_expand_commits
+        {
+            let rows = self.visible_history_rows(cx);
+            if let Some(row) = self
+                .selected_history_row_index(&rows)
+                .and_then(|index| rows.get(index))
+            {
+                match row {
+                    HistoryRow::Commit { sha, .. } if !self.history_files.contains_key(sha) => {
+                        self.toggle_history_files(*sha, cx);
+                    }
+                    HistoryRow::Directory {
+                        sha,
+                        path,
+                        collapsed: true,
+                        ..
+                    } => {
+                        self.history_collapsed_directories
+                            .remove(&(*sha, path.clone()));
+                        self.invalidate_history_rows();
+                        cx.notify();
+                    }
+                    HistoryRow::Commit { .. } | HistoryRow::Directory { .. } => {
+                        self.select_next_history_entry(cx);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         let Some(entry) = self.get_selected_entry().cloned() else {
             return;
         };
@@ -2505,6 +2572,55 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_tab == GitPanelTab::History
+            && GitPanelSettings::get_global(cx).history_expand_commits
+        {
+            let rows = self.visible_history_rows(cx);
+            if let Some(index) = self.selected_history_row_index(&rows) {
+                let row = &rows[index];
+                let sha = row.selection().sha();
+                let directory = match row {
+                    HistoryRow::Directory {
+                        path,
+                        collapsed: false,
+                        ..
+                    } => Some(path.clone()),
+                    HistoryRow::Directory { depth, .. } | HistoryRow::File { depth, .. } => rows
+                        [..index]
+                        .iter()
+                        .rev()
+                        .take_while(|row| !matches!(row, HistoryRow::Commit { .. }))
+                        .find_map(|row| match row {
+                            HistoryRow::Directory {
+                                path,
+                                depth: parent_depth,
+                                ..
+                            } if parent_depth < depth => Some(path.clone()),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                if let Some(directory) = directory {
+                    self.history_collapsed_directories
+                        .insert((sha, directory.clone()));
+                    self.focused_history_row = Some(HistorySelection::Directory(sha, directory));
+                } else {
+                    self.history_files.remove(&sha);
+                    self.focused_history_row = Some(HistorySelection::Commit(sha));
+                }
+                self.invalidate_history_rows();
+                if let Some(index) = self
+                    .focused_history_row
+                    .as_ref()
+                    .and_then(|selection| selected_row_index(&rows, selection))
+                {
+                    self.commit_history_list.scroll_to_reveal_item(index);
+                }
+                self.history_keyboard_nav = true;
+                cx.notify();
+            }
+            return;
+        }
         let Some(selected_index) = self.selected_entry else {
             return;
         };
@@ -5846,6 +5962,7 @@ impl GitPanel {
         let active_repository_changed = self.active_repository.as_ref().map(Entity::entity_id)
             != new_active_repository.as_ref().map(Entity::entity_id);
         if active_repository_changed {
+            self.reset_history_expansion();
             self.clear_marks();
             self.set_skip_hooks_enabled(false, cx);
             if self.amend_pending {
@@ -6011,6 +6128,7 @@ impl GitPanel {
 
         let active_repository = self.project.read(cx).active_repository(cx);
         if active_repository != self.active_repository {
+            self.reset_history_expansion();
             self.active_repository = active_repository;
             self.git_access = None;
             self.clear_marks();
@@ -7908,6 +8026,91 @@ impl GitPanel {
         }
     }
 
+    fn toggle_history_files(&mut self, sha: Oid, cx: &mut Context<Self>) {
+        if self.history_files.remove(&sha).is_some() {
+            self.invalidate_history_rows();
+            cx.notify();
+            return;
+        }
+        let Some(repository) = self.active_repository.clone() else {
+            return;
+        };
+        self.history_load_generation += 1;
+        let generation = self.history_load_generation;
+        self.history_files
+            .insert(sha, HistoryFileState::Loading(generation));
+        self.invalidate_history_rows();
+        let repository_id = repository.entity_id();
+        let task = repository.update(cx, |repository, cx| {
+            repository.load_commit_diff(sha.to_string(), false, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.active_repository.as_ref().map(Entity::entity_id) != Some(repository_id)
+                    || !matches!(this.history_files.get(&sha), Some(HistoryFileState::Loading(current)) if *current == generation)
+                {
+                    return;
+                }
+                let state = match result {
+                    Ok(diff) => HistoryFileState::Loaded {
+                        shallow: diff.is_shallow_boundary,
+                        files: diff.files.iter().map(|file| history_files::HistoryFile {
+                            path: file.path.clone(),
+                            status: file.status(),
+                        }).collect(),
+                    },
+                    Err(error) => HistoryFileState::Error(error.to_string()),
+                };
+                this.history_files.insert(sha, state);
+                this.invalidate_history_rows();
+                cx.notify();
+            }).ok();
+        }).detach();
+        cx.notify();
+    }
+
+    fn invalidate_history_rows(&mut self) {
+        // Keep the old rows so the next render can preserve the list's scroll anchor.
+        self.rendered_history.get_mut().settings = None;
+    }
+
+    fn reset_history_expansion(&mut self) {
+        self.history_files.clear();
+        self.history_collapsed_directories.clear();
+        self.invalidate_history_rows();
+        self.focused_history_row = None;
+    }
+
+    fn visible_history_rows(&self, cx: &App) -> Vec<HistoryRow> {
+        history_rows(
+            self.commit_history_entries(),
+            &self.history_files,
+            &self.history_collapsed_directories,
+            GitPanelSettings::get_global(cx).tree_view,
+        )
+    }
+
+    fn history_selection(&self) -> Option<HistorySelection> {
+        self.focused_history_row.clone().or_else(|| {
+            self.focused_history_entry
+                .and_then(|index| self.commit_history_entries().get(index))
+                .map(|entry| HistorySelection::Commit(entry.sha))
+        })
+    }
+
+    fn selected_history_row_index(&self, rows: &[HistoryRow]) -> Option<usize> {
+        selected_row_index(rows, &self.history_selection()?)
+    }
+
+    fn set_history_row_selection(&mut self, selection: HistorySelection) {
+        self.focused_history_entry = self
+            .commit_history_entries()
+            .iter()
+            .position(|entry| entry.sha == selection.sha());
+        self.focused_history_row = Some(selection);
+    }
+
     fn active_history_entry_index(&self) -> Option<usize> {
         let active_history_sha = self.active_history_sha?;
         self.commit_history_entries()
@@ -7916,7 +8119,7 @@ impl GitPanel {
     }
 
     fn update_active_history_sha(&mut self, cx: &mut Context<Self>) {
-        let active_history_sha = maybe!({
+        let active_commit = maybe!({
             let repository = self.active_repository.as_ref()?;
             let commit_view = self
                 .workspace
@@ -7927,20 +8130,37 @@ impl GitPanel {
             if commit_view.repository() != repository {
                 return None;
             }
-            commit_view.commit_sha().parse().ok()
+            Some((
+                commit_view.commit_sha().parse().ok()?,
+                commit_view.file_filter().cloned(),
+            ))
         });
+        let active_history_sha = active_commit.as_ref().map(|(sha, _)| *sha);
         if self.active_history_sha == active_history_sha {
             return;
         }
         self.active_history_sha = active_history_sha;
         if let Some(index) = self.active_history_entry_index() {
             self.focused_history_entry = Some(index);
+            let keep_file_selection = matches!(
+                (&self.focused_history_row, active_commit.as_ref()),
+                (Some(HistorySelection::File(sha, path)), Some((active_sha, Some(active_path))))
+                    if sha == active_sha && path == active_path
+            );
+            if GitPanelSettings::get_global(cx).history_expand_commits && !keep_file_selection {
+                self.focused_history_row = self.active_history_sha.map(HistorySelection::Commit);
+            }
         }
         cx.notify();
     }
 
     fn select_next_history_entry(&mut self, cx: &mut Context<Self>) {
+        if GitPanelSettings::get_global(cx).history_expand_commits {
+            self.select_adjacent_history_row(true, cx);
+            return;
+        }
         let count = self.commit_history_entries().len();
+        self.focused_history_row = None;
         if count == 0 {
             return;
         }
@@ -7950,13 +8170,17 @@ impl GitPanel {
         };
         self.focused_history_entry = Some(new_index);
         self.history_keyboard_nav = true;
-        self.commit_history_scroll_handle
-            .scroll_to_item(new_index, ScrollStrategy::Top);
+        self.commit_history_list.scroll_to_reveal_item(new_index);
         cx.notify();
     }
 
     fn select_previous_history_entry(&mut self, cx: &mut Context<Self>) {
+        if GitPanelSettings::get_global(cx).history_expand_commits {
+            self.select_adjacent_history_row(false, cx);
+            return;
+        }
         let count = self.commit_history_entries().len();
+        self.focused_history_row = None;
         if count == 0 {
             return;
         }
@@ -7966,12 +8190,75 @@ impl GitPanel {
         };
         self.focused_history_entry = Some(new_index);
         self.history_keyboard_nav = true;
-        self.commit_history_scroll_handle
-            .scroll_to_item(new_index, ScrollStrategy::Top);
+        self.commit_history_list.scroll_to_reveal_item(new_index);
         cx.notify();
     }
 
-    fn open_selected_history_commit(&self, window: &mut Window, cx: &mut App) {
+    fn select_adjacent_history_row(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let rows = self.visible_history_rows(cx);
+        let index = self.selected_history_row_index(&rows).map_or(0, |index| {
+            if forward {
+                (index + 1).min(rows.len() - 1)
+            } else {
+                index.saturating_sub(1)
+            }
+        });
+        if let Some(row) = rows.get(index) {
+            self.set_history_row_selection(row.selection());
+            self.history_keyboard_nav = true;
+            self.commit_history_list.scroll_to_reveal_item(index);
+            cx.notify();
+        }
+    }
+
+    fn activate_history_selection(
+        &mut self,
+        selection: HistorySelection,
+        repository: Option<WeakEntity<Repository>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match selection {
+            HistorySelection::Commit(sha) => self.toggle_history_files(sha, cx),
+            HistorySelection::Directory(sha, path) => {
+                let key = (sha, path);
+                if !self.history_collapsed_directories.remove(&key) {
+                    self.history_collapsed_directories.insert(key);
+                }
+                self.invalidate_history_rows();
+                cx.notify();
+            }
+            HistorySelection::File(sha, path) => {
+                if let Some(repository) = repository {
+                    CommitView::open(
+                        sha.to_string(),
+                        repository,
+                        self.workspace.clone(),
+                        CommitViewOptions {
+                            file_filter: Some(path),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            HistorySelection::Message(_) => {}
+        }
+    }
+
+    fn open_selected_history_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if GitPanelSettings::get_global(cx).history_expand_commits {
+            let rows = self.visible_history_rows(cx);
+            if let Some(row) = self
+                .selected_history_row_index(&rows)
+                .and_then(|index| rows.get(index))
+            {
+                let repository = self.active_repository.as_ref().map(Entity::downgrade);
+                self.activate_history_selection(row.selection(), repository, window, cx);
+            }
+            return;
+        }
         let Some(index) = self.focused_history_entry else {
             return;
         };
@@ -8018,6 +8305,9 @@ impl GitPanel {
             cx,
         );
         self.focused_history_entry = Some(index);
+        self.focused_history_row = GitPanelSettings::get_global(cx)
+            .history_expand_commits
+            .then_some(HistorySelection::Commit(commit.sha));
         self.history_keyboard_nav = false;
         self.set_context_menu(context_menu, position, Some(index), window, cx);
     }
@@ -8052,6 +8342,7 @@ impl GitPanel {
                 self.load_commit_history(cx);
             }
             GitPanelTab::Changes => {
+                self.reset_history_expansion();
                 self.set_commit_history(CommitHistory::Loading, cx);
                 self._repo_subscriptions.clear();
             }
@@ -8139,12 +8430,26 @@ impl GitPanel {
         // Keep the focused entry within range as the history grows or clears,
         // starting from the active commit when nothing is focused yet.
         let count = self.commit_history_entries().len();
-        let focused = self
-            .focused_history_entry
+        let selected_index = self.focused_history_row.as_ref().and_then(|selection| {
+            self.commit_history_entries()
+                .iter()
+                .position(|entry| entry.sha == selection.sha())
+        });
+        let focused = selected_index
+            .or(self.focused_history_entry)
             .or_else(|| self.active_history_entry_index());
         self.focused_history_entry =
             focused.and_then(|focused| (count > 0).then(|| focused.min(count - 1)));
+        if let CommitHistory::Loaded(entries) = &self.commit_history
+            && self.focused_history_row.is_some()
+            && selected_index.is_none()
+        {
+            self.focused_history_row = entries
+                .get(self.focused_history_entry.unwrap_or(0))
+                .map(|entry| HistorySelection::Commit(entry.sha));
+        }
         if changed {
+            self.invalidate_history_rows();
             cx.notify();
         }
     }
@@ -8186,8 +8491,73 @@ impl GitPanel {
         let active_repository = self.active_repository.as_ref()?;
         let workspace = self.workspace.clone();
         let repo_weak = active_repository.downgrade();
-        let item_count = entries.len();
-        let commit_history_scroll_handle = self.commit_history_scroll_handle.clone();
+        let settings = GitPanelSettings::get_global(cx);
+        let expand_commits = settings.history_expand_commits;
+        let tree_view = settings.tree_view;
+        let file_icons = settings.file_icons;
+        let history_list = self.commit_history_list.clone();
+        let (rows, focused_history_row) = {
+            let mut rendered = self.rendered_history.borrow_mut();
+            let settings = (expand_commits, expand_commits && tree_view);
+            if rendered.settings != Some(settings) {
+                let rows: Rc<[HistoryRow]> = if expand_commits {
+                    self.visible_history_rows(cx).into()
+                } else {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(|(index, entry)| HistoryRow::Commit {
+                            index,
+                            sha: entry.sha,
+                        })
+                        .collect()
+                };
+                let previous_rows = &rendered.rows;
+                // Keep cached measurements and the scroll anchor for unchanged rows.
+                let prefix = previous_rows
+                    .iter()
+                    .zip(rows.iter())
+                    .take_while(|(old, new)| old.same_layout_row(new))
+                    .count();
+                let suffix = previous_rows[prefix..]
+                    .iter()
+                    .rev()
+                    .zip(rows[prefix..].iter().rev())
+                    .take_while(|(old, new)| old.same_layout_row(new))
+                    .count();
+                if prefix != previous_rows.len() || prefix != rows.len() {
+                    history_list.splice_with_height_hints(
+                        prefix..previous_rows.len() - suffix,
+                        rows[prefix..rows.len() - suffix].iter().map(|row| {
+                            let height = if matches!(row, HistoryRow::Commit { .. }) {
+                                rems(3.375)
+                            } else {
+                                HISTORY_CHILD_HEIGHT
+                            };
+                            height.to_pixels(window.rem_size())
+                        }),
+                    );
+                }
+                rendered.settings = Some(settings);
+                rendered.rows = rows;
+                rendered.focused_row = None;
+            }
+            let focused_row = if expand_commits {
+                self.history_selection().and_then(|selection| {
+                    if let Some((previous, index)) = &rendered.focused_row
+                        && *previous == selection
+                    {
+                        return *index;
+                    }
+                    let index = selected_row_index(&rendered.rows, &selection);
+                    rendered.focused_row = Some((selection, index));
+                    index
+                })
+            } else {
+                None
+            };
+            (rendered.rows.clone(), focused_row)
+        };
         let remote = self.git_remote(cx);
 
         let focused_history_entry = self.focused_history_entry;
@@ -8215,33 +8585,29 @@ impl GitPanel {
                 .size_full()
                 .overflow_hidden()
                 .child(
-                    uniform_list("commit_history_list", item_count, {
+                    list(history_list.clone(), {
                         let workspace = workspace;
                         let repo_weak = repo_weak;
                         let git_panel = cx.weak_entity();
-                        move |range, window, cx| {
-                            let date_style = GitPanelSettings::get_global(cx).date_style;
-                            let visible_data: Vec<Option<Arc<CommitData>>> = repo_weak
-                                .update(cx, |repository, cx| {
-                                    entries[range.clone()]
-                                        .iter()
-                                        .map(|entry| {
+                        move |row_index, window, cx| {
+                            let Some(row) = rows.get(row_index) else {
+                                return Empty.into_any_element();
+                            };
+                            match row {
+                                HistoryRow::Commit { index, .. } => {
+                                    let index = *index;
+                                    let entry = &entries[index];
+                                    let date_style = GitPanelSettings::get_global(cx).date_style;
+                                    let data = repo_weak
+                                        .update(cx, |repository, cx| {
                                             match repository.fetch_commit_data(entry.sha, false, cx)
                                             {
                                                 CommitDataState::Loaded(data) => Some(data.clone()),
                                                 CommitDataState::Loading(_) => None,
                                             }
                                         })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-
-                            entries[range.clone()]
-                                .iter()
-                                .zip(visible_data)
-                                .enumerate()
-                                .map(|(ix, (entry, data))| {
-                                    let index = range.start + ix;
+                                        .ok()
+                                        .flatten();
                                     let sha_string = entry.sha.to_string();
                                     let sha_shared: SharedString = sha_string.clone().into();
                                     let short_sha: SharedString =
@@ -8284,13 +8650,19 @@ impl GitPanel {
                                     .render(window, cx);
 
                                     let is_unpushed = index < ahead_count;
-                                    let is_focused = focused_history_entry == Some(index);
+                                    let is_focused = if expand_commits {
+                                        focused_history_row == Some(row_index)
+                                    } else {
+                                        focused_history_entry == Some(index)
+                                    };
                                     let is_active = active_history_sha == Some(entry.sha);
                                     let is_context_menu_target =
                                         context_menu_target_index == Some(index);
                                     let workspace = workspace.clone();
                                     let repo = repo_weak.clone();
                                     let sha_for_click = sha_string;
+                                    let oid_for_click = entry.sha;
+                                    let git_panel_for_click = git_panel.clone();
 
                                     let dot_separator = || {
                                         Label::new("•")
@@ -8449,7 +8821,11 @@ impl GitPanel {
                                                 };
 
                                                 Tooltip::with_meta(
-                                                    "View Commit Diff",
+                                                    if expand_commits {
+                                                        "Toggle Changed Files"
+                                                    } else {
+                                                        "View Commit Diff"
+                                                    },
                                                     None,
                                                     description,
                                                     cx,
@@ -8462,6 +8838,10 @@ impl GitPanel {
                                                 git_panel
                                                     .update(cx, |panel, cx| {
                                                         panel.focused_history_entry = Some(index);
+                                                        panel.focused_history_row = expand_commits
+                                                            .then_some(HistorySelection::Commit(
+                                                                oid_for_click,
+                                                            ));
                                                         panel.history_keyboard_nav = false;
                                                         cx.notify();
                                                     })
@@ -8485,6 +8865,17 @@ impl GitPanel {
                                             }
                                         })
                                         .on_click(move |_, window, cx| {
+                                            if expand_commits {
+                                                git_panel_for_click
+                                                    .update(cx, |panel, cx| {
+                                                        panel.toggle_history_files(
+                                                            oid_for_click,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .ok();
+                                                return;
+                                            }
                                             CommitView::open(
                                                 sha_for_click.clone(),
                                                 repo.clone(),
@@ -8495,14 +8886,158 @@ impl GitPanel {
                                             );
                                         })
                                         .into_any_element()
-                                })
-                                .collect()
+                                }
+                                row => {
+                                    let (content, depth) = match row {
+                                        HistoryRow::Directory {
+                                            name,
+                                            depth,
+                                            collapsed,
+                                            ..
+                                        } => (
+                                            h_flex()
+                                                .gap_1()
+                                                .min_w_0()
+                                                .child(
+                                                    Icon::new(if *collapsed {
+                                                        IconName::ChevronRight
+                                                    } else {
+                                                        IconName::ChevronDown
+                                                    })
+                                                    .size(IconSize::XSmall)
+                                                    .color(Color::Muted),
+                                                )
+                                                .child(
+                                                    Icon::new(if *collapsed {
+                                                        IconName::Folder
+                                                    } else {
+                                                        IconName::FolderOpen
+                                                    })
+                                                    .size(IconSize::Small)
+                                                    .color(Color::Muted),
+                                                )
+                                                .child(
+                                                    Label::new(name.clone())
+                                                        .size(LabelSize::Small)
+                                                        .truncate(),
+                                                ),
+                                            *depth,
+                                        ),
+                                        HistoryRow::File { file, depth, .. } => {
+                                            use git::repository::CommitFileStatus;
+                                            let (status, color) = match file.status {
+                                                CommitFileStatus::Added => {
+                                                    ("A", Color::VersionControlAdded)
+                                                }
+                                                CommitFileStatus::Modified => {
+                                                    ("M", Color::VersionControlModified)
+                                                }
+                                                CommitFileStatus::Deleted => {
+                                                    ("D", Color::VersionControlDeleted)
+                                                }
+                                            };
+                                            let name = if tree_view {
+                                                file.path.file_name().unwrap_or_default()
+                                            } else {
+                                                file.path.as_unix_str()
+                                            };
+                                            let icon = if file_icons {
+                                                FileIcons::get_icon(file.path.as_std_path(), cx)
+                                            } else {
+                                                None
+                                            };
+                                            (
+                                                h_flex()
+                                                    .min_w_0()
+                                                    .gap_1()
+                                                    .children(icon.map(|icon| {
+                                                        Icon::from_path(icon)
+                                                            .size(IconSize::Small)
+                                                            .color(Color::Muted)
+                                                    }))
+                                                    .child(
+                                                        Label::new(name.to_string())
+                                                            .size(LabelSize::Small)
+                                                            .truncate(),
+                                                    )
+                                                    .child(div().flex_1())
+                                                    .child(
+                                                        Label::new(status)
+                                                            .size(LabelSize::Small)
+                                                            .color(color)
+                                                            .flex_none(),
+                                                    ),
+                                                *depth,
+                                            )
+                                        }
+                                        HistoryRow::Message { text, .. } => (
+                                            h_flex().min_w_0().child(
+                                                Label::new(text.clone())
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted)
+                                                    .truncate(),
+                                            ),
+                                            1,
+                                        ),
+                                        HistoryRow::Commit { .. } => {
+                                            return Empty.into_any_element();
+                                        }
+                                    };
+                                    let selection = row.selection();
+                                    let interactive =
+                                        !matches!(selection, HistorySelection::Message(_));
+                                    let git_panel = git_panel.clone();
+                                    let repo = repo_weak.clone();
+                                    h_flex()
+                                        .id(("history-child", row_index))
+                                        .h(HISTORY_CHILD_HEIGHT)
+                                        .w_full()
+                                        .pr_2()
+                                        .pl(px(TREE_INDENT * depth as f32))
+                                        .border_1()
+                                        .border_color(gpui::transparent_black())
+                                        .when(
+                                            focused_history_row == Some(row_index)
+                                                && is_panel_focused
+                                                && show_focus_border,
+                                            |style| {
+                                                style.border_color(
+                                                    cx.theme().colors().panel_focused_border,
+                                                )
+                                            },
+                                        )
+                                        .when(interactive, |style| {
+                                            style.cursor_pointer().hover(|style| {
+                                                style.bg(cx.theme().colors().element_hover)
+                                            })
+                                        })
+                                        .child(content.flex_1())
+                                        .on_click(move |_, window, cx| {
+                                            git_panel
+                                                .update(cx, |panel, cx| {
+                                                    panel.set_history_row_selection(
+                                                        selection.clone(),
+                                                    );
+                                                    panel.history_keyboard_nav = false;
+                                                    cx.notify();
+                                                    panel.activate_history_selection(
+                                                        selection.clone(),
+                                                        Some(repo.clone()),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })
+                                                .ok();
+                                        })
+                                        .into_any_element()
+                                }
+                            }
                         }
                     })
-                    .size_full()
-                    .track_scroll(&commit_history_scroll_handle),
+                    .with_sizing_behavior(ListSizingBehavior::Auto)
+                    .size_full(),
                 )
-                .vertical_scrollbar_for(&commit_history_scroll_handle, window, cx),
+                .vertical_scrollbar_for(&history_list, window, cx),
         )
     }
 
@@ -11871,6 +12406,80 @@ mod tests {
 
         test.open_commit(middle_sha);
         assert_eq!(test.history_state(), (Some(middle_sha), Some(1)));
+    }
+
+    fn enable_history_expansion(cx: &mut App) {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .git_panel
+                    .get_or_insert_default()
+                    .history_expand_commits = Some(true);
+            })
+        });
+    }
+
+    #[gpui::test]
+    async fn test_history_render_reuses_rows_until_expansion_changes(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (mut test, [newest, ..]) = history_panel_with_commits(cx).await;
+        test.workspace
+            .update_in(&mut test.cx, |workspace, window, cx| {
+                workspace.add_panel(test.panel.clone(), window, cx);
+                workspace.open_panel::<GitPanel>(window, cx);
+            });
+        let render_rows = |test: &mut HistoryPanelTest| {
+            test.panel.update(&mut test.cx, |_, cx| cx.notify());
+            test.cx.update(|window, cx| window.draw(cx).clear(cx));
+            test.panel.read_with(&test.cx, |panel, _| {
+                panel.rendered_history.borrow().rows.clone()
+            })
+        };
+
+        let commits = render_rows(&mut test);
+        assert_eq!(commits.len(), 3);
+        assert!(Rc::ptr_eq(&commits, &render_rows(&mut test)));
+
+        test.cx.update(|_, cx| enable_history_expansion(cx));
+        assert!(!Rc::ptr_eq(&commits, &render_rows(&mut test)));
+
+        test.panel.update(&mut test.cx, |panel, cx| {
+            panel.toggle_history_files(newest, cx);
+        });
+        let expanded = render_rows(&mut test);
+        assert_eq!(expanded.len(), 4);
+        assert!(Rc::ptr_eq(&expanded, &render_rows(&mut test)));
+    }
+
+    #[gpui::test]
+    async fn test_history_keeps_selection_after_opening_file(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(enable_history_expansion);
+        let (mut test, [newest, middle, _]) = history_panel_with_commits(cx).await;
+        test.open_commit(newest);
+
+        let path = RepoPath::new("a.txt").unwrap();
+        test.panel.update_in(&mut test.cx, |panel, window, cx| {
+            panel.history_files.insert(
+                middle,
+                HistoryFileState::Loaded {
+                    files: vec![history_files::HistoryFile {
+                        path: path.clone(),
+                        status: git::repository::CommitFileStatus::Modified,
+                    }],
+                    shallow: false,
+                },
+            );
+            panel.invalidate_history_rows();
+            panel.focused_history_row = Some(HistorySelection::File(middle, path.clone()));
+            panel.open_selected_history_commit(window, cx);
+        });
+        test.cx.run_until_parked();
+
+        assert_eq!(test.history_state(), (Some(middle), Some(1)));
+        test.panel.read_with(&test.cx, |panel, _| {
+            assert!(panel.focused_history_row == Some(HistorySelection::File(middle, path)));
+        });
     }
 
     #[gpui::test]
